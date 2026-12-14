@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Duck.ai: отправка текста ИИ
 // @namespace    http://tampermonkey.net/
-// @version      1.0
-// @description  Вставляет текст в поле ввода Duck.ai и отправляет его
+// @version      1.1
+// @description  Вставляет текст в поле ввода Duck.ai и отправляет его; поддержка сессий и нового чата
 // @author       You
 // @match        https://duck.ai/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=duck.ai
@@ -17,6 +17,18 @@
     const SEL_CHAT_INPUT = '[data-testid="duckai-chat-input"]';       // контейнер поля ввода
     const SEL_TEXTAREA  = 'textarea[name="user-prompt"]';             // само поле ввода
     const SEL_SEND_BTN  = 'button[type="submit"][aria-label="Отправить"]'; // кнопка отправки
+
+    // Кнопка «Новый чат»: точный селектор неизвестен (сохранённая вёрстка —
+    // главная DDG, не чат), поэтому перебираем кандидатов. Если интерфейс
+    // Duck.ai изменится и кандидат перестанет находиться — агент обновит
+    // список по сырому хвосту страницы (см. [new-chat-failed] в ответе).
+    const NEW_CHAT_CANDIDATES = [
+        'button[aria-label="Новый чат"]',
+        'button[aria-label="New chat"]',
+        '[data-testid="new-chat"]',
+        '[data-testid="chat-new-button"]',
+        'a[href*="/chat/new"]'
+    ];
 
     /**
      * Вставляет текст в чат Duck.ai и отправляет его.
@@ -63,6 +75,28 @@
     // sendToAI('Привет!')
     window.sendToAI = sendToAI;
 
+    /**
+     * Создаёт новый чат Duck.ai (чистый контекст).
+     * Перебирает кандидатов-селекторов; если ничего не найдено — возвращает
+     * false, и вызывающая сторона пометит ответ, чтобы агент мог обновить
+     * список NEW_CHAT_CANDIDATES.
+     */
+    function newChat() {
+        // 1. Селекторы-кандидаты
+        for (const sel of NEW_CHAT_CANDIDATES) {
+            const el = document.querySelector(sel);
+            if (el) { el.click(); return true; }
+        }
+        // 2. Поиск по тексту кнопки/ссылки
+        const norm = s => (s || '').trim().toLowerCase();
+        const all = document.querySelectorAll('button, a');
+        for (const el of all) {
+            const t = norm(el.textContent) || norm(el.getAttribute('aria-label'));
+            if (t === 'новый чат' || t === 'new chat') { el.click(); return true; }
+        }
+        return false;
+    }
+
     // --- Кнопка в интерфейсе страницы ---
     function addButton() {
         const container = document.querySelector(SEL_CHAT_INPUT);
@@ -101,6 +135,10 @@
     const BRIDGE_URL = 'http://127.0.0.1:8765';
     const processedJobs = new Set(); // не обрабатывать задачу дважды
 
+    // Уникальный id этой вкладки (сессии: несколько вкладок duck.ai могут
+    // работать одновременно, claim выдаёт задачу только одной из них).
+    const TAB_ID = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
     function bridgePost(path, payload) {
         GM_xmlhttpRequest({
             method: 'POST',
@@ -112,6 +150,14 @@
         });
     }
 
+    // Регистрация вкладки в реестре сессий моста (повторяем каждые 15 сек,
+    // чтобы /sessions показывал, какие вкладки живы).
+    function registerSession() {
+        bridgePost('/register', { tab_id: TAB_ID, name: document.title.slice(0, 40) });
+    }
+    registerSession();
+    setInterval(registerSession, 15000);
+
     // --- Вычленение ответа из текста страницы ---
     // После вопроса страница показывает: «Duck.ai сказал» → имя модели →
     // текст ответа → служебные строки («Перейти к последнему ответу»,
@@ -120,7 +166,11 @@
     // обновить здесь.
     const MARK_START = 'Duck.ai сказал';
     const MARK_ENDS  = ['Перейти к последнему ответу', 'Инструменты',
-                        'Все чаты конфиденциальны'];
+                        'Все чаты конфиденциальны', 'Второе мнение'];
+    // Плейсхолдеры UI: пока модель генерирует, страница может показывать
+    // такие строки — их нельзя выдавать за ответ.
+    const PLACEHOLDERS = ['Ответ генерируется', 'Generating', 'Генерирую',
+                          'Модель думает'];
 
     /**
      * Из текста страницы возвращает только ответ модели:
@@ -142,7 +192,10 @@
         const lines = rest.split('\n');
         while (lines.length && !lines[0].trim()) lines.shift();
         if (lines.length > 1) lines.shift(); // строка с именем модели
-        return lines.join('\n').trim();
+        const result = lines.join('\n').trim();
+        // Плейсхолдер генерации — ответ ещё не готов, ждём дальше.
+        if (PLACEHOLDERS.some(p => result.includes(p))) return null;
+        return result;
     }
 
     /**
@@ -164,7 +217,8 @@
             done = true;
             observer.disconnect();
             clearInterval(btnWatcher);
-            bridgePost('/result', { id: jobId, answer: answer.slice(0, 8000) });
+            bridgePost('/result', { id: jobId, tab_id: TAB_ID,
+                                   answer: answer.slice(0, 8000) });
             console.log('[bridge] ответ отправлен для задачи ' + jobId);
         }
 
@@ -204,27 +258,45 @@
         }, 110 * 1000);
     }
 
-    function bridgePoll() {
+    // Забор задач через /claim (атомарно: задачу берёт первая свободная
+    // вкладка). Если задача с new_chat=true — сначала создаём новый чат
+    // (чистый контекст), потом отправляем вопрос.
+    function bridgeClaim() {
         GM_xmlhttpRequest({
-            method: 'GET',
-            url: BRIDGE_URL + '/poll',
+            method: 'POST',
+            url: BRIDGE_URL + '/claim',
+            data: JSON.stringify({ tab_id: TAB_ID }),
+            headers: { 'Content-Type': 'application/json' },
             onload: r => {
-                let jobs;
-                try { jobs = JSON.parse(r.responseText).jobs; }
+                let job;
+                try { job = JSON.parse(r.responseText).job; }
                 catch { return; }
-                for (const job of jobs || []) {
-                    if (processedJobs.has(job.id)) continue;
-                    processedJobs.add(job.id);
-                    console.log('[bridge] получена задача ' + job.id);
+                if (!job || processedJobs.has(job.id)) return;
+                processedJobs.add(job.id);
+                console.log('[bridge] получена задача ' + job.id);
+
+                if (job.new_chat) {
+                    const created = newChat();
+                    if (!created) {
+                        console.warn('[duck-ai] кнопка «Новый чат» не найдена — ' +
+                            'вопрос уйдёт в текущий чат, агент обновит ' +
+                            'NEW_CHAT_CANDIDATES');
+                    }
+                    // даём UI время на переключение чата
+                    setTimeout(() => {
+                        sendToAI(job.text);
+                        setTimeout(() => captureAndReport(job.id), 500);
+                    }, created ? 800 : 0);
+                } else {
                     sendToAI(job.text);
                     setTimeout(() => captureAndReport(job.id), 500);
                 }
             },
-            // сервер не запущен — молча пропускаем (ошибка каждые 3 сек)
+            // сервер не запущен — молча пропускаем (ошибка каждые 1 сек)
             onerror: () => {}
         });
     }
 
-    setInterval(bridgePoll, 1000); // опрос моста раз в секунду
-    console.log('[duck-ai] Мост с curl включён: ' + BRIDGE_URL);
+    setInterval(bridgeClaim, 1000); // опрос моста раз в секунду
+    console.log('[duck-ai] Мост с curl включён: ' + BRIDGE_URL + ' (вкладка ' + TAB_ID + ')');
 })();

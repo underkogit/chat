@@ -27,7 +27,8 @@ import threading
 import uuid
 
 PORT = 8765
-JOBS = {}            # id -> {"text", "answer", "event"}
+JOBS = {}            # id -> {"text", "answer", "event", "claimed_by", "new_chat"}
+SESSIONS = {}        # tab_id -> {"last_seen", "name"}
 LOCK = threading.Lock()
 
 
@@ -48,6 +49,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for jid, j in JOBS.items() if j["answer"] is None
                 ]
             self._json({"jobs": pending})
+        elif self.path == "/sessions":
+            import time as _t
+            with LOCK:
+                # чистим сессии, молчавшие дольше 5 минут
+                stale = [tid for tid, s in SESSIONS.items()
+                         if _t.time() - s["last_seen"] > 300]
+                for tid in stale:
+                    del SESSIONS[tid]
+                out = [
+                    {"tab_id": tid, "name": s.get("name", ""),
+                     "alive": _t.time() - s["last_seen"] < 30}
+                    for tid, s in SESSIONS.items()
+                ]
+            self._json({"sessions": out})
         elif self.path == "/pending":
             with LOCK:
                 out = [
@@ -60,13 +75,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({"error": "unknown endpoint"}, 404)
 
     def do_POST(self):
+        import time as _t
         length = int(self.headers.get("Content-Length", 0))
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
             return self._json({"error": "bad json"}, 400)
 
-        if self.path == "/ask":
+        if self.path == "/register":
+            tid = data.get("tab_id", "")
+            with LOCK:
+                SESSIONS[tid] = {"last_seen": _t.time(),
+                                 "name": data.get("name", "")}
+            return self._json({"ok": True})
+
+        elif self.path == "/claim":
+            # атомарная выдача задачи: первая открытая вкладка забирает её,
+            # остальные получают null (защита от двойной обработки)
+            tid = data.get("tab_id", "")
+            with LOCK:
+                for jid, j in JOBS.items():
+                    if j["answer"] is None and not j.get("claimed_by"):
+                        j["claimed_by"] = tid
+                        self._json({"job": {"id": jid, "text": j["text"],
+                                            "new_chat": j.get("new_chat", False)}})
+                        return
+                self._json({"job": None})
+
+        elif self.path == "/ask":
             # Кодировка-устойчивый вариант: text_b64 (base64 от UTF-8)
             # переживает любую кодировку оболочки; обычный text тоже поддержан.
             text = data.get("text", "")
@@ -79,7 +115,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ev = threading.Event()
             with LOCK:
                 JOBS[jid] = {"text": text,
-                             "answer": None, "event": ev}
+                             "answer": None, "event": ev,
+                             "claimed_by": None,
+                             "new_chat": bool(data.get("new_chat", False))}
             timeout = float(data.get("timeout", 120))
             done = ev.wait(timeout)
             answer = JOBS.get(jid, {}).get("answer")

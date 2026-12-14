@@ -13,12 +13,16 @@
   POST /result    {"id": "...", "answer": "..."}  (вызывает плагин)
   GET  /pending   -> отладка: все незавершённые задачи
 
-Пример (PowerShell):
+Пример (PowerShell) — ВАЖНО: тело отправлять UTF-8 байтами, иначе кириллица
+в системной кодировке превратится в "??????":
+  $body = @{ text = "Сколько 2+2?" } | ConvertTo-Json
   Invoke-RestMethod http://127.0.0.1:8765/ask -Method Post `
-    -ContentType 'application/json' -Body '{"text":"Сколько 2+2?"}'
+    -ContentType 'application/json; charset=utf-8' `
+    -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
 """
 import http.server
 import json
+import base64
 import threading
 import uuid
 
@@ -63,10 +67,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
 
         if self.path == "/ask":
+            # Кодировка-устойчивый вариант: text_b64 (base64 от UTF-8)
+            # переживает любую кодировку оболочки; обычный text тоже поддержан.
+            text = data.get("text", "")
+            if "text_b64" in data and data["text_b64"]:
+                try:
+                    text = base64.b64decode(data["text_b64"]).decode("utf-8")
+                except Exception:
+                    return self._json({"error": "bad text_b64"}, 400)
             jid = uuid.uuid4().hex
             ev = threading.Event()
             with LOCK:
-                JOBS[jid] = {"text": data.get("text", ""),
+                JOBS[jid] = {"text": text,
                              "answer": None, "event": ev}
             timeout = float(data.get("timeout", 120))
             done = ev.wait(timeout)

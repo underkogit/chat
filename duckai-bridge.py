@@ -1,0 +1,104 @@
+# -*- coding: utf-8 -*-
+"""
+Мост между curl и плагином Duck.ai (Tampermonkey).
+
+Запуск:   python duckai-bridge.py
+Порт:     127.0.0.1:8765 (только локально, наружу не торчит)
+
+Протокол:
+  curl POST /ask  {"text": "...", "timeout": 120}
+      -> ставит задачу в очередь; плагин её забирает, отправляет в Duck.ai
+         и возвращает ответ модели. Ждёт до timeout секунд.
+  GET  /poll      -> очередь задач для плагина
+  POST /result    {"id": "...", "answer": "..."}  (вызывает плагин)
+  GET  /pending   -> отладка: все незавершённые задачи
+
+Пример (PowerShell):
+  Invoke-RestMethod http://127.0.0.1:8765/ask -Method Post `
+    -ContentType 'application/json' -Body '{"text":"Сколько 2+2?"}'
+"""
+import http.server
+import json
+import threading
+import uuid
+
+PORT = 8765
+JOBS = {}            # id -> {"text", "answer", "event"}
+LOCK = threading.Lock()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/poll":
+            with LOCK:
+                pending = [
+                    {"id": jid, "text": j["text"]}
+                    for jid, j in JOBS.items() if j["answer"] is None
+                ]
+            self._json({"jobs": pending})
+        elif self.path == "/pending":
+            with LOCK:
+                out = [
+                    {"id": jid, "text": j["text"],
+                     "answered": j["answer"] is not None}
+                    for jid, j in JOBS.items()
+                ]
+            self._json({"jobs": out})
+        else:
+            self._json({"error": "unknown endpoint"}, 404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            return self._json({"error": "bad json"}, 400)
+
+        if self.path == "/ask":
+            jid = uuid.uuid4().hex
+            ev = threading.Event()
+            with LOCK:
+                JOBS[jid] = {"text": data.get("text", ""),
+                             "answer": None, "event": ev}
+            timeout = float(data.get("timeout", 120))
+            done = ev.wait(timeout)
+            answer = JOBS.get(jid, {}).get("answer")
+            self._json({"id": jid, "done": done, "answer": answer})
+            with LOCK:
+                JOBS.pop(jid, None)
+
+        elif self.path == "/result":
+            jid = data.get("id")
+            with LOCK:
+                job = JOBS.get(jid)
+                if job:
+                    job["answer"] = data.get("answer", "")
+                    job["event"].set()
+                    found = True
+                else:
+                    found = False
+            self._json({"ok": found})
+
+        else:
+            self._json({"error": "unknown endpoint"}, 404)
+
+    def log_message(self, fmt, *args):
+        print("[bridge] %s - %s" % (self.address_string(), fmt % args))
+
+
+if __name__ == "__main__":
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"Duck.ai bridge запущен на http://127.0.0.1:{PORT}")
+    print("Остановка: Ctrl+C")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
